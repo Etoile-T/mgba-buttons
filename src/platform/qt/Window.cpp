@@ -2,10 +2,24 @@
  *
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
- * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ * Modified for "mGBA (with buttons)" (porymap-ja, 2026): adds a bar of buttons under the
+ * game screen (see ButtonBar.cpp), CleanShot-like screenshot thumbnails (ShotThumbnail.cpp), recording to MP4 or GIF
+ * with one button (ScreenRecorder.mm), keeping the window above Porymap (PorymapFloat.mm), and handing screenshots and
+ * MP4 recordings to CleanShot X's Quick Access Overlay when it is installed (CleanShot.mm). */
 #include "Window.h"
 
+#include <QApplication>
+#include <QClipboard>
+#include <QScreen>
 #include <QKeyEvent>
+#include <QToolBar>
+#include <QToolButton>
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <cstdio>
 #include <QKeySequence>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -60,6 +74,15 @@
 #include "SensorView.h"
 #include "ShaderSelector.h"
 #include "ShortcutController.h"
+#include "ButtonBar.h"
+#include "RecordSelfTest.h"
+#include "ShotSelfTest.h"
+#include "ShotThumbnail.h"
+#ifdef Q_OS_MAC
+#include "CleanShot.h"
+#include "PorymapFloat.h"
+#include "ScreenRecorder.h"
+#endif
 #include "TileView.h"
 #include "VideoProxy.h"
 #include "VideoView.h"
@@ -175,8 +198,10 @@ Window::Window(CoreManager* manager, ConfigController* config, int playerId, QWi
 
 	m_shortcutController->setConfigController(m_config);
 	m_shortcutController->setActionMapper(&m_actions);
+	setupPorymapFloat();
 	setupMenu(menuBar());
 	setupOptions();
+	setupButtonBar();
 }
 
 Window::~Window() {
@@ -893,6 +918,7 @@ void Window::toggleFullScreen() {
 }
 
 void Window::gameStarted() {
+	m_buttonBar->setGameActive(true);
 	for (Action* action : m_gameActions) {
 		action->setEnabled(true);
 	}
@@ -909,6 +935,18 @@ void Window::gameStarted() {
 	}
 	attachWidget(m_display.get());
 	setFocus();
+#ifdef Q_OS_MAC
+	// "mGBA (with buttons)": opened from Porymap -> put the window at the top right of Porymap's window once
+	if (!m_porymapPlaced) {
+		m_porymapPlaced = true;
+		const QStringList rect = qEnvironmentVariable("PORYMAP_JA_RECT").split(',');
+		if (rect.size() == 4) {
+			const int x = rect[0].toInt(), y = rect[1].toInt(), w = rect[2].toInt();
+			move(qMax(x, x + w - frameGeometry().width() - 24), y + 72);
+		}
+	}
+	m_porymapFloat->setEnabled(m_porymapFloat->isEnabled()); // apply the level to the window
+#endif
 
 #ifndef Q_OS_MAC
 	if (isFullScreen()) {
@@ -974,6 +1012,12 @@ void Window::gameStarted() {
 }
 
 void Window::gameStopped() {
+#ifdef Q_OS_MAC
+	if (m_recorder && m_recorder->isRecording()) {
+		m_recorder->stop(); // Keep what was recorded
+	}
+#endif
+	m_buttonBar->setGameActive(false);
 	for (Action* action : m_platformActions) {
 		action->setEnabled(true);
 	}
@@ -1106,6 +1150,13 @@ void Window::reloadAudioDriver() {
 		m_audioProcessor.reset();
 	}
 
+	// "mGBA (with buttons)": for checks (MGBA_BUTTONS_NO_SPEAKER=1), never open the speakers. The core still makes the
+	// sound (so a recording has it), but nothing is played. Use it with -C audioSync=0 (nothing takes the sound)
+	if (qEnvironmentVariable("MGBA_BUTTONS_NO_SPEAKER") == "1") {
+		printf("speakers: not used (MGBA_BUTTONS_NO_SPEAKER)\n");
+		fflush(stdout);
+		return;
+	}
 	m_audioProcessor = std::unique_ptr<AudioProcessor>(AudioProcessor::create());
 	m_audioProcessor->setInput(m_controller);
 	m_audioProcessor->configure(m_config);
@@ -1638,6 +1689,7 @@ void Window::setupMenu(QMenuBar* menubar) {
 #ifdef USE_PNG
 	addGameAction(tr("Take &screenshot"), "screenshot", [this]() {
 		m_controller->screenshot();
+		showScreenshotThumbnail(); // "mGBA (with buttons)"
 	}, "av", tr("F12"));
 #endif
 
@@ -1653,6 +1705,11 @@ void Window::setupMenu(QMenuBar* menubar) {
 	addGameAction(tr("Adjust layer placement..."), "placementControl", openControllerTView<PlacementControl>(), "av");
 
 	m_actions.addMenu(tr("&Tools"), "tools");
+#ifdef Q_OS_MAC
+	Action* porymapFloat = m_config->addOption("porymapFloat")->addBoolean(tr("Keep above Porymap"), &m_actions, "tools");
+	porymapFloat->setActive(m_config->getOption("porymapFloat").toInt());
+	m_actions.addSeparator("tools");
+#endif
 	m_actions.addAction(tr("View &logs..."), "viewLogs", static_cast<QWidget*>(m_logView), &QWidget::show, "tools");
 
 	m_actions.addAction(tr("Game &overrides..."), "overrideWindow", [this]() {
@@ -1916,6 +1973,328 @@ void Window::setupOptions() {
 		updateTitle();
 	}, this);
 
+}
+
+// "mGBA (with buttons)": the bar of buttons under the game screen. Each button does the same as the menu item.
+namespace {
+const QString SHOT_SCALE_OPTION = QStringLiteral("porymapShotScale");
+const QString RECORD_FORMAT_OPTION = QStringLiteral("porymapRecordFormat"); // "mp4" or "gif"
+constexpr int RECORD_TICK_MS = 250;
+}
+
+void Window::setupButtonBar() {
+	m_buttonBar = new ButtonBar(this);
+	m_buttonBar->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	QToolBar* toolbar = new QToolBar(this);
+	toolbar->setObjectName("toolbar_Buttons");
+	toolbar->setMovable(false);
+	toolbar->setFloatable(false);
+	toolbar->setContextMenuPolicy(Qt::PreventContextMenu);
+	toolbar->toggleViewAction()->setVisible(false);
+	toolbar->addWidget(m_buttonBar); // The bar gives the toolbar its own color (light or dark)
+	addToolBar(Qt::BottomToolBarArea, toolbar);
+	// The window is never narrower than the buttons (the toolbar would otherwise be squeezed and the buttons overlap).
+	// The window has its own minimum size (set above), so the toolbar's minimum alone is not enough
+	toolbar->setMinimumWidth(m_buttonBar->minimumWidth());
+	setMinimumWidth(qMax(minimumWidth(), m_buttonBar->minimumWidth()));
+
+	connect(m_buttonBar, &ButtonBar::pauseToggled, this, [this](bool paused) {
+		Action* action = m_actions.getAction("pause");
+		if (action) {
+			action->trigger(paused);
+		}
+	});
+	connect(this, &Window::paused, m_buttonBar, &ButtonBar::setPaused);
+	connect(m_buttonBar, &ButtonBar::resetClicked, this, [this]() {
+		Action* action = m_actions.getAction("reset");
+		if (action) {
+			action->trigger();
+		}
+	});
+	// Fast forward on/off: the same as "Fast forward" (Shift+Tab). Holding Tab still works as in mGBA
+	Action* fastForward = m_actions.getAction("fastForward");
+	connect(m_buttonBar, &ButtonBar::fastForwardToggled, this, [fastForward](bool on) {
+		if (fastForward) {
+			fastForward->trigger(on);
+		}
+	});
+	if (fastForward) {
+		connect(fastForward, &Action::activated, m_buttonBar, &ButtonBar::setFastForward);
+	}
+	connect(m_buttonBar, &ButtonBar::screenshotClicked, this, [this]() {
+		Action* action = m_actions.getAction("screenshot"); // Same as "Take screenshot" (F12)
+		if (action) {
+			action->trigger();
+		}
+	});
+	connect(m_buttonBar, &ButtonBar::muteToggled, this, [this](bool muted) {
+		m_config->setOption("mute", muted);
+	});
+	connect(m_buttonBar, &ButtonBar::volumeChanged, this, [this](int percent) {
+		m_config->setOption("volume", percent * 0x100 / 100);
+	});
+
+	// Follow changes made from the menu or the settings
+	m_config->addOption("mute")->connect([this](const QVariant& value) {
+		m_buttonBar->setMuted(value.toInt());
+	}, m_buttonBar);
+	m_config->addOption("volume")->connect([this](const QVariant& value) {
+		m_buttonBar->setVolume(value.toInt() * 100 / 0x100);
+	}, m_buttonBar);
+	m_buttonBar->setMuted(m_config->getOption("mute").toInt());
+	m_buttonBar->setVolume(m_config->getOption("volume", 0x100).toInt() * 100 / 0x100);
+
+	// The scale for Copy, Save and drag of the thumbnails (1x-4x), remembered for the next time.
+	// The large preview has the same segments: choosing there also changes the bar and the setting
+	m_buttonBar->setShotScale(m_config->getQtOption(SHOT_SCALE_OPTION).toInt());
+	connect(m_buttonBar, &ButtonBar::shotScaleChanged, this, [this](int scale) {
+		m_config->setQtOption(SHOT_SCALE_OPTION, scale);
+	});
+	m_shots = new ShotThumbnailStack(this, [this]() { return m_buttonBar->shotScale(); }, [this](int scale) {
+		m_buttonBar->setShotScale(scale);
+		m_config->setQtOption(SHOT_SCALE_OPTION, m_buttonBar->shotScale());
+	});
+
+	setupRecorder();
+
+	// Self test (only when MGBA_BUTTONS_SELFTEST is set to an output folder)
+	const QString selfTest = qEnvironmentVariable("MGBA_BUTTONS_SELFTEST");
+	if (!selfTest.isEmpty()) {
+		QTimer::singleShot(6000, this, [this, selfTest]() { runSelfTest(selfTest); });
+	}
+	// Self test of recording (only when MGBA_BUTTONS_RECORD_TEST is set to an output folder)
+	const QString recordTest = qEnvironmentVariable("MGBA_BUTTONS_RECORD_TEST");
+	if (!recordTest.isEmpty()) {
+		QTimer::singleShot(4000, this, [this, recordTest]() { runRecordSelfTest(recordTest); });
+	}
+}
+
+// The record button: MP4 (H.264 + AAC) or GIF, straight to the Desktop (the same folder as "保存" of the screenshots),
+// at the scale chosen for the screenshots. When it is written, the thumbnail shows it at the bottom left of the screen
+void Window::setupRecorder() {
+	m_buttonBar->setRecordFormat(m_config->getQtOption(RECORD_FORMAT_OPTION).toString() == "gif" ? 1 : 0);
+	connect(m_buttonBar, &ButtonBar::recordFormatChanged, this, [this](int format) {
+		m_config->setQtOption(RECORD_FORMAT_OPTION, format == 1 ? "gif" : "mp4");
+	});
+#ifdef Q_OS_MAC
+	m_recorder = new ScreenRecorder(this);
+	m_recordTimer = new QTimer(this);
+	m_recordTimer->setInterval(RECORD_TICK_MS);
+	connect(m_recordTimer, &QTimer::timeout, this, [this]() {
+		if (m_recorder->isRecording()) {
+			m_buttonBar->setRecordState(ButtonBar::RecordState::RECORDING, m_recorder->elapsedMs());
+		}
+	});
+	connect(m_buttonBar, &ButtonBar::recordClicked, this, &Window::toggleRecording);
+	connect(m_recorder, &ScreenRecorder::finished, this, [this](const ScreenRecorder::Result& result) {
+		m_recordTimer->stop();
+		m_buttonBar->setRecordState(ButtonBar::RecordState::IDLE);
+		if (!result.error.isEmpty()) {
+			QMessageBox::warning(this, QString::fromUtf8("録画"), QString::fromUtf8("録画を保存できませんでした。\n%1").arg(result.error));
+			return;
+		}
+		QImage poster = result.poster;
+		if (poster.isNull() && m_controller) {
+			poster = m_controller->getPixels();
+		}
+		// MP4: CleanShot X's Quick Access Overlay if it is there (GIF is not supported by it: our own thumbnail)
+		if (result.format == ScreenRecorder::Format::MP4 && CleanShot::openInQuickAccess(result.path)) {
+			return;
+		}
+		const QString badge = ButtonBar::elapsedText(result.durationMs) + QString::fromUtf8(" · ") + ScreenRecorder::formatName(result.format);
+		m_shots->add(poster, QString(), ShotRecording{result.path, badge});
+	});
+#else
+	m_buttonBar->recordButton()->hide();
+	m_buttonBar->recordFormatSegments()->hide();
+#endif
+}
+
+void Window::toggleRecording() {
+#ifdef Q_OS_MAC
+	if (m_recorder->isRecording()) {
+		m_recorder->stop();
+		m_buttonBar->setRecordState(ButtonBar::RecordState::FINISHING);
+		return;
+	}
+	if (m_recorder->isFinishing() || !m_controller) {
+		return;
+	}
+	const ScreenRecorder::Format format = m_buttonBar->recordFormat() == 1 ? ScreenRecorder::Format::GIF : ScreenRecorder::Format::MP4;
+	QString error;
+	if (!m_recorder->start(m_controller, format, m_buttonBar->shotScale(), shotSaveFolder(), &error)) {
+		QMessageBox::warning(this, QString::fromUtf8("録画"), QString::fromUtf8("録画を始められませんでした。\n%1").arg(error));
+		return;
+	}
+	m_buttonBar->setRecordState(ButtonBar::RecordState::RECORDING, 0);
+	m_recordTimer->start();
+#endif
+}
+
+void Window::runRecordSelfTest(const QString& outDir) {
+#ifdef Q_OS_MAC
+	RecordSelfTestContext context{this, m_buttonBar, m_shots, m_recorder, outDir};
+	QGBA::runRecordSelfTest(context, [this]() {
+		printf("record self test done\n");
+		fflush(stdout);
+		close();
+	});
+#else
+	Q_UNUSED(outDir);
+	close();
+#endif
+}
+
+// After "Take screenshot": the file is written by the emulator thread with the usual name (<ROM>-<number>.png in the
+// screenshot folder, or the ROM's folder). Find the newest one and show it as a thumbnail (or the screen, if not found).
+void Window::showScreenshotThumbnail() {
+	const QString romPath = windowFilePath();
+	const QDateTime started = QDateTime::currentDateTime().addSecs(-2);
+	QTimer::singleShot(300, this, [this, romPath, started]() {
+		QString dir = m_config->getOption("screenshotPath");
+		if (dir.isEmpty()) {
+			dir = QFileInfo(romPath).absolutePath();
+		}
+		const QString base = QFileInfo(romPath).completeBaseName();
+		QString newest;
+		QDateTime newestTime = started;
+		const QFileInfoList files = QDir(dir).entryInfoList({base + "-*.png"}, QDir::Files);
+		for (const QFileInfo& file : files) {
+			if (file.lastModified() >= newestTime) {
+				newestTime = file.lastModified();
+				newest = file.absoluteFilePath();
+			}
+		}
+		QImage image = newest.isEmpty() ? QImage() : QImage(newest);
+		if (image.isNull() && m_controller) {
+			image = m_controller->getPixels();
+			newest.clear();
+		}
+#ifdef Q_OS_MAC
+		// CleanShot X's Quick Access Overlay if it is there, at the scale chosen on the bar (else our own thumbnail)
+		if (!image.isNull() && openScreenshotInCleanShot(image, newest)) {
+			return;
+		}
+#endif
+		m_shots->add(image, newest);
+	});
+}
+
+#ifdef Q_OS_MAC
+// The file given to CleanShot: the screenshot itself at 1x, or a copy scaled up (nearest) at 2x-4x in the temporary
+// folder, so that Copy and Save in CleanShot give the size chosen on the bar
+bool Window::openScreenshotInCleanShot(const QImage& image, const QString& path) {
+	if (!CleanShot::isAvailable()) {
+		return false;
+	}
+	const int scale = m_buttonBar->shotScale();
+	QString file = path;
+	if (file.isEmpty() || scale > 1) {
+		const QDir dir(QDir::temp().filePath("mgba-buttons-cleanshot"));
+		QDir().mkpath(dir.absolutePath());
+		const QString base = path.isEmpty() ? QString("mGBA_%1").arg(QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss"))
+		                                    : QFileInfo(path).completeBaseName();
+		file = dir.filePath(scale > 1 ? QString("%1_%2x.png").arg(base).arg(scale) : base + ".png");
+		const QImage scaled = scale > 1 ? image.scaled(image.size() * scale, Qt::IgnoreAspectRatio, Qt::FastTransformation) : image;
+		if (!scaled.save(file, "PNG")) {
+			return false;
+		}
+	}
+	return CleanShot::openInQuickAccess(file);
+}
+#endif
+
+void Window::setupPorymapFloat() {
+#ifdef Q_OS_MAC
+	m_porymapFloat = new PorymapFloat(this);
+	// Opened from Porymap: turn "Keep above Porymap" on and remember it, so it also works when mGBA is already open
+	// or Porymap does not pass the variables
+	if (qEnvironmentVariable("PORYMAP_JA_FLOAT") == "1" && !m_config->getOption("porymapFloat").toInt()) {
+		m_config->setOption("porymapFloat", true);
+		m_config->write();
+	}
+	m_porymapFloat->setPorymapFullScreenHint(qEnvironmentVariable("PORYMAP_JA_FULLSCREEN") == "1");
+	ConfigOption* option = m_config->addOption("porymapFloat");
+	option->connect([this](const QVariant& value) {
+		m_porymapFloat->setEnabled(value.toInt());
+	}, this);
+	m_porymapFloat->setEnabled(m_config->getOption("porymapFloat").toInt());
+#endif
+}
+
+void Window::runSelfTest(const QString& outDir) {
+	grab().save(outDir + "/window.png");
+	if (m_controller) {
+		m_controller->getPixels().save(outDir + "/core_pixels.png");
+	}
+	for (QToolButton* button : m_buttonBar->findChildren<QToolButton*>()) {
+		printf("button %s: visible=%d enabled=%d checked=%d\n", qPrintable(button->objectName()),
+		       button->isVisible(), button->isEnabled(), button->isChecked());
+	}
+	printf("game running=%d bar height=%d window=%d,%d %dx%d\n", m_controller ? 1 : 0, m_buttonBar->height(),
+	       frameGeometry().x(), frameGeometry().y(), frameGeometry().width(), frameGeometry().height());
+#ifdef Q_OS_MAC
+	const QString self = PorymapFloat::selfBundleId();
+	printf("float: enabled=%d fullscreen-hint=%d self=%s\n", m_porymapFloat->isEnabled(), m_porymapFloat->lastPorymapFullScreen(), qPrintable(self));
+	for (bool fullScreen : {false, true}) {
+		for (PorymapFloat::Level level : {PorymapFloat::Level::FLOATING, PorymapFloat::Level::NORMAL}) {
+			const PorymapFloat::Appearance a = PorymapFloat::appearanceFor(level, fullScreen, 0);
+			printf("appearance: level=%s porymap-fullscreen=%d -> behavior=0x%lx window-level=%ld accessory=%d\n",
+			       level == PorymapFloat::Level::FLOATING ? "floating" : "normal", fullScreen, a.behavior, a.windowLevel, a.accessory);
+		}
+	}
+	const QList<QRect> screens = {QRect(0, 0, 1512, 982), QRect(1512, -200, 2560, 1440)};
+	const QList<QPair<QString, QRect>> windows = {
+		{"fills main screen", QRect(0, 0, 1512, 982)}, {"fills 2nd screen", QRect(1512, -200, 2560, 1440)},
+		{"maximized (below menu bar)", QRect(0, 33, 1512, 949)}, {"small window", QRect(100, 80, 1200, 800)}};
+	for (const auto& window : windows) {
+		printf("fullscreen check: %s -> %d\n", qPrintable(window.first), PorymapFloat::fillsAScreen(window.second, screens));
+	}
+	printf("fullscreen check: this process's windows -> %d\n", PorymapFloat::isAppFullScreen(QCoreApplication::applicationPid()));
+	for (const QString& front : {QString(PorymapFloat::PORYMAP_BUNDLE_ID), self, QString("com.apple.finder"), QString("com.apple.Safari"), self}) {
+		const PorymapFloat::Level level = m_porymapFloat->onFrontmostChanged(front, -1);
+		const PorymapFloat::Appearance a = m_porymapFloat->currentAppearance();
+		printf("float: front=%s -> %s behavior=0x%lx window-level=%ld accessory=%d\n", qPrintable(front),
+		       level == PorymapFloat::Level::FLOATING ? "floating" : "normal", a.behavior, a.windowLevel, a.accessory);
+	}
+#endif
+	// Fast forward is on/off: press once -> on, press again -> off (the button and the menu item agree)
+	QToolButton* fast = m_buttonBar->findChild<QToolButton*>("button_FastForward");
+	Action* fastAction = m_actions.getAction("fastForward");
+	if (fast && fastAction) {
+		fast->click();
+		printf("fast forward after 1st press: button=%d menu=%d\n", fast->isChecked(), fastAction->isActive());
+		fast->click();
+		printf("fast forward after 2nd press: button=%d menu=%d\n", fast->isChecked(), fastAction->isActive());
+		fastAction->trigger(true);
+		printf("fast forward from the menu: button=%d menu=%d\n", fast->isChecked(), fastAction->isActive());
+		fastAction->trigger(false);
+	}
+	fflush(stdout);
+	QToolButton* shot = m_buttonBar->findChild<QToolButton*>("button_Screenshot");
+	if (shot) {
+		shot->click();
+	}
+	QTimer::singleShot(0, this, [this, outDir]() {
+#ifdef Q_OS_MAC
+		const PorymapFloat::Appearance overlay = PorymapFloat::overlayAppearance(0);
+		printf("overlay: behavior=0x%lx window-level=%ld\n", overlay.behavior, overlay.windowLevel);
+		fflush(stdout);
+#endif
+		ShotSelfTestContext context{this, m_buttonBar, m_shots, [this]() {
+			QToolButton* shot = m_buttonBar->findChild<QToolButton*>("button_Screenshot");
+			if (shot) {
+				shot->click();
+			}
+		}, [this]() { return m_config->getQtOption(SHOT_SCALE_OPTION).toString(); }, outDir};
+		runShotSelfTest(context);
+		QTimer::singleShot(qEnvironmentVariableIntValue("MGBA_BUTTONS_SELFTEST_WAIT_MS") + 100, this, [this]() {
+			printf("thumbnails after wait=%d\n", static_cast<int>(m_shots->thumbnails().size()));
+			printf("self test done\n");
+			fflush(stdout);
+			close();
+		});
+	});
 }
 
 void Window::attachWidget(QWidget* widget) {

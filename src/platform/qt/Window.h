@@ -2,7 +2,11 @@
  *
  * This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
- * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ *
+ * Modified for "mGBA (with buttons)" (porymap-ja, 2026): adds a bar of buttons under the
+ * game screen (see ButtonBar.cpp), CleanShot-like screenshot thumbnails (ShotThumbnail.cpp), recording to MP4 or GIF
+ * with one button (ScreenRecorder.mm) and keeping the window above Porymap (PorymapFloat.mm). */
 #pragma once
 
 #include <QAction>
@@ -30,6 +34,10 @@
 namespace QGBA {
 
 class AudioProcessor;
+class ButtonBar;
+class PorymapFloat;
+class ScreenRecorder;
+class ShotThumbnailStack;
 class ConfigController;
 class CoreController;
 class CoreManager;
@@ -164,6 +172,16 @@ private:
 
 	void setupMenu(QMenuBar*);
 	void setupOptions();
+	void setupButtonBar();
+	void setupPorymapFloat();
+	void showScreenshotThumbnail();
+#ifdef Q_OS_MAC
+	bool openScreenshotInCleanShot(const QImage& image, const QString& path);
+#endif
+	void setupRecorder();
+	void toggleRecording();
+	void runSelfTest(const QString& outDir);
+	void runRecordSelfTest(const QString& outDir);
 	void openStateWindow(LoadSave);
 
 	void attachWidget(QWidget* widget);
@@ -215,6 +233,12 @@ private:
 #endif
 	LoadSaveState* m_stateWindow = nullptr;
 	WindowBackground* m_screenWidget;
+	ButtonBar* m_buttonBar = nullptr;
+	ShotThumbnailStack* m_shots = nullptr;
+	ScreenRecorder* m_recorder = nullptr;
+	QTimer* m_recordTimer = nullptr;
+	PorymapFloat* m_porymapFloat = nullptr;
+	bool m_porymapPlaced = false;
 	QPixmap m_logo{":/res/mgba-1024.png"};
 	ConfigController* m_config;
 	InputController m_inputController;

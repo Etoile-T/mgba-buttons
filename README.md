@@ -1,3 +1,21 @@
+# mGBA（ボタン付き） / mGBA (with buttons)
+
+[mGBA](https://github.com/mgba-emu/mgba) 0.10.5 に、ゲーム画面の下のボタンの列（一時停止・リセット・早送り・音・スクショ・録画）、
+CleanShot 風のスクショのサムネイル、MP4・GIF の録画（macOS の AVFoundation・ImageIO）、
+CleanShot X の Quick Access Overlay への受け渡しなどを足した版です。
+[porymap-ja](https://github.com/Etoile-T/porymap-ja) の「ROM で遊ぶ」で使います。
+
+- 元: mGBA 0.10.5（タグ `0.10.5`）。最初のコミットが元のまま、そのあとのコミットが変更です。
+- ライセンス: 元と同じ Mozilla Public License 2.0（[LICENSE](LICENSE)）。
+- 変えた所と使い方: [porymap-ja/README.md](porymap-ja/README.md)
+- 作り方（macOS）: `brew install qt@5 libpng` のあと `sh build_macos.sh`。`build-buttons/dist/mGBA（ボタン付き）.app` ができます。
+
+This is a modified mGBA 0.10.5 (MPL-2.0) with a button bar, screenshot thumbnails, MP4/GIF recording and
+CleanShot X integration, made for porymap-ja. The first commit is upstream 0.10.5 unchanged.
+It is not an official mGBA release; please do not report its problems to the mGBA project.
+
+---
+
 mGBA
 ====
 

@@ -140,6 +140,13 @@ set(SOURCE_FILES
 	TileView.cpp
 	utils.cpp
 	Window.cpp
+	ButtonBar.cpp
+	LineIcon.cpp
+	RecordSelfTest.cpp
+	ScaleSegments.cpp
+	ShotPreview.cpp
+	ShotSelfTest.cpp
+	ShotThumbnail.cpp
 	VFileDevice.cpp
 	VideoProxy.cpp
 	VideoView.cpp)
@@ -393,6 +400,14 @@ if(WIN32)
 endif()
 
 list(APPEND QT_LIBRARIES ${QT}::Widgets ${QT}::Network)
+if(APPLE)
+	# "mGBA (with buttons)": keep the window above Porymap, and record to MP4 / GIF with the system's frameworks
+	# (Objective-C++; no FFmpeg)
+	target_sources(${BINARY_NAME}-qt PRIVATE PorymapFloat.mm ScreenRecorder.mm CleanShot.mm)
+	set_source_files_properties(PorymapFloat.mm ScreenRecorder.mm CleanShot.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+	list(APPEND QT_LIBRARIES "-framework AppKit" "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo"
+	     "-framework ImageIO" "-framework CoreGraphics")
+endif()
 if(BUILD_GL OR BUILD_GLES2 OR BUILD_EPOXY)
 	list(APPEND QT_LIBRARIES ${OPENGL_LIBRARY} ${OPENGLES2_LIBRARY})
 endif()
